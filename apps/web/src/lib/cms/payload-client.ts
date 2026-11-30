@@ -1,4 +1,5 @@
 import 'server-only';
+import { unstable_cache } from 'next/cache';
 import type { Where } from 'payload';
 import { cmsOrigin } from '../config';
 import {
@@ -324,4 +325,30 @@ async function requestLocalPayload(
   }
 }
 
-export const payloadClient: PayloadClient = { request: requestLocalPayload };
+// Cache only successful anonymous CMS reads. Never cache transient failures.
+export const payloadClient: PayloadClient = {
+  async request(resource, query = {}) {
+    const tags = [
+      `cms:${resource}`,
+      ...(query.mode && (resource === 'services' || resource === 'drivers')
+        ? ['cms:locations']
+        : []),
+      ...(query.mode && resource === 'locations' ? ['cms:services'] : []),
+    ];
+    try {
+      return await unstable_cache(
+        async () => {
+          const result = await requestLocalPayload(resource, query);
+          if (!result.ok) throw new Error(result.reason);
+          return result;
+        },
+        ['public-local-cms-v1', resource, JSON.stringify(query)],
+        { revalidate: CMS_REVALIDATE_SECONDS, tags },
+      )();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : '';
+      if (reason === 'invalid' || reason === 'unconfigured') return { ok: false, reason };
+      return { ok: false, reason: 'unavailable' };
+    }
+  },
+};
